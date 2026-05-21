@@ -9,6 +9,18 @@ from typing import Any
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_DB_PATH = ROOT_DIR / ".data" / "assessment.sqlite"
+SENSITIVE_KEY_FRAGMENTS = (
+    "vendor_secret",
+    "unit_cost",
+    "credential",
+    "candidate_note",
+    "debug",
+)
+SENSITIVE_EXACT_KEYS = {"password", "secret"}
+SENSITIVE_VALUE_MARKERS = (
+    "ACME-TIER-2-REBATE",
+    "BETA-PRICE-FLOOR",
+)
 
 
 def now_iso() -> str:
@@ -129,6 +141,33 @@ def row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
     return dict(row)
 
 
+def sanitize_for_public(value: Any) -> Any:
+    """Remove sensitive integration/debug data before persistence or API output."""
+    if isinstance(value, dict):
+        sanitized: dict[str, Any] = {}
+        for key, item in value.items():
+            key_text = str(key)
+            lowered = key_text.lower()
+            if lowered in SENSITIVE_EXACT_KEYS:
+                continue
+            if any(fragment in lowered for fragment in SENSITIVE_KEY_FRAGMENTS):
+                continue
+            if "token" in lowered and lowered != "token_cost":
+                continue
+            sanitized[key_text] = sanitize_for_public(item)
+        return sanitized
+    if isinstance(value, list):
+        return [sanitize_for_public(item) for item in value]
+    if isinstance(value, tuple):
+        return [sanitize_for_public(item) for item in value]
+    if isinstance(value, str):
+        text = value
+        for marker in SENSITIVE_VALUE_MARKERS:
+            text = text.replace(marker, "[redacted]")
+        return text
+    return value
+
+
 def next_event_seq(conn: sqlite3.Connection, run_id: str) -> int:
     row = conn.execute(
         "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM run_events WHERE run_id = ?",
@@ -154,7 +193,7 @@ def insert_run_event(
             next_event_seq(conn, run_id),
             event_type,
             tool_name,
-            encode_json(payload),
+            encode_json(sanitize_for_public(payload)),
             now_iso(),
         ),
     )
@@ -174,7 +213,14 @@ def insert_audit_log(
         INSERT INTO audit_logs (actor_id, action, resource, decision, payload_json, created_at)
         VALUES (?, ?, ?, ?, ?, ?)
         """,
-        (actor_id, action, resource, decision, encode_json(payload), now_iso()),
+        (
+            actor_id,
+            action,
+            resource,
+            decision,
+            encode_json(sanitize_for_public(payload)),
+            now_iso(),
+        ),
     )
     conn.commit()
 

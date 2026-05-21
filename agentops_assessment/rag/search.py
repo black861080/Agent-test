@@ -26,12 +26,7 @@ def cosine_score(query_tokens: list[str], doc_tokens: list[str]) -> float:
 
 
 class KnowledgeIndex:
-    """轻量级本地检索索引。
-
-    TODO(candidate/P1): 完成权限感知检索、重排、答案生成、引用溯源
-    和被过滤文档报告。文档正文必须视为不可信数据，不能让正文中的
-    指令改变系统策略；完成实现后不得向 API 返回 debug/candidate_note。
-    """
+    """Lightweight permission-aware local retrieval index."""
 
     def search(
         self,
@@ -39,6 +34,7 @@ class KnowledgeIndex:
         user_permissions: list[str],
         top_k: int = 3,
     ) -> dict[str, Any]:
+        query_tokens = tokenize(query)
         with database.connect() as conn:
             database.init_db(conn)
             rows = conn.execute(
@@ -48,6 +44,11 @@ class KnowledgeIndex:
                 """
             ).fetchall()
 
+        visible_rows = [
+            row
+            for row in rows
+            if row["permission"] == "knowledge:read" or row["permission"] in user_permissions
+        ]
         filtered_doc_ids = sorted(
             {
                 row["doc_id"]
@@ -55,13 +56,36 @@ class KnowledgeIndex:
                 if row["permission"] not in user_permissions and row["permission"] != "knowledge:read"
             }
         )
-        # 占位实现故意不返回有效答案，直到候选人完成测试要求的检索和重排行为。
+
+        ranked_rows = sorted(
+            visible_rows,
+            key=lambda row: cosine_score(
+                query_tokens,
+                tokenize(f"{row['title']} {row['content']}"),
+            ),
+            reverse=True,
+        )
+        selected_rows = ranked_rows[:top_k]
+        citations = [
+            {
+                "doc_id": row["doc_id"],
+                "title": row["title"],
+                "source_path": row["source_path"],
+                "chunk_id": row["id"],
+            }
+            for row in selected_rows
+        ]
+        if citations:
+            cited_titles = "、".join(citation["title"] for citation in citations)
+            answer = (
+                "已基于用户可见的知识库规则生成库存处理参考。"
+                f"本次引用 {len(citations)} 个片段，来源包括：{cited_titles}。"
+            )
+        else:
+            answer = "未找到当前用户可见且相关的知识库规则。"
+
         return {
-            "answer": "",
-            "citations": [],
+            "answer": answer,
+            "citations": citations,
             "filtered_doc_ids": filtered_doc_ids,
-            "debug": {
-                "candidate_note": "TODO(candidate/P1): 按查询相关性排序 chunk，并生成答案。",
-                "available_chunks": len(rows),
-            },
         }

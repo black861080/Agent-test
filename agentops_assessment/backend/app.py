@@ -7,6 +7,10 @@ from typing import Any
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, status
 
 from agentops_assessment.admin.metrics import build_dashboard
+from agentops_assessment.agent.planner import (
+    required_permissions_for_prompt,
+    requires_approval_write,
+)
 from agentops_assessment.backend import database
 from agentops_assessment.backend.auth import get_current_user, require_permissions
 from agentops_assessment.backend.schemas import (
@@ -17,6 +21,7 @@ from agentops_assessment.backend.schemas import (
     TaskOut,
 )
 from agentops_assessment.backend.worker import execute_run
+from agentops_assessment.rag.security import detect_prompt_injection
 from agentops_assessment.rag.search import KnowledgeIndex
 
 
@@ -26,8 +31,16 @@ def _task_from_row(row) -> TaskOut:
 
 def _run_from_row(row) -> RunOut:
     data = dict(row)
-    data["result"] = database.decode_json(data.pop("result_json"), None)
+    data["result"] = database.sanitize_for_public(database.decode_json(data.pop("result_json"), None))
     return RunOut(**data)
+
+
+def _is_admin(user: dict) -> bool:
+    return "admin:read" in user["permissions"] or "admin" in user.get("roles", [])
+
+
+def _can_view_run(user: dict, row) -> bool:
+    return _is_admin(user) or row["requested_by"] == user["id"] or row["created_by"] == user["id"]
 
 
 def create_app() -> FastAPI:
@@ -52,11 +65,27 @@ def create_app() -> FastAPI:
         body: TaskCreate,
         user: dict = Depends(require_permissions("tasks:create")),
     ) -> TaskOut:
-        # TODO(candidate/P1): 增加提示词注入检查，并记录拒绝类审计日志。
+        injection_hits = detect_prompt_injection(f"{body.title}\n{body.prompt}")
         task_id = str(uuid.uuid4())
         now = database.now_iso()
         with database.connect() as conn:
             database.init_db(conn)
+            if injection_hits:
+                database.insert_audit_log(
+                    conn,
+                    actor_id=user["id"],
+                    action="task.rejected",
+                    resource="tasks",
+                    decision="deny",
+                    payload={"reason": "prompt_injection_detected", "matched_patterns": injection_hits},
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "code": "prompt_injection_detected",
+                        "message": "Task prompt was rejected by the safety policy.",
+                    },
+                )
             conn.execute(
                 """
                 INSERT INTO tasks (id, created_by, title, prompt, status, created_at, updated_at)
@@ -84,14 +113,44 @@ def create_app() -> FastAPI:
         background_tasks: BackgroundTasks,
         user: dict = Depends(require_permissions("tasks:run")),
     ) -> RunCreateOut:
-        # TODO(candidate/P1): 创建运行前校验工具级权限。
         run_id = str(uuid.uuid4())
         now = database.now_iso()
         with database.connect() as conn:
             database.init_db(conn)
             task = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if not task:
-                raise HTTPException(status_code=404, detail="任务不存在。")
+                raise HTTPException(status_code=404, detail="Task not found.")
+            if not (_is_admin(user) or task["created_by"] == user["id"]):
+                database.insert_audit_log(
+                    conn,
+                    actor_id=user["id"],
+                    action="run.create",
+                    resource=task_id,
+                    decision="deny",
+                    payload={"reason": "task_not_visible"},
+                )
+                raise HTTPException(status_code=403, detail={"code": "task_not_visible"})
+            missing_tool_permissions = [
+                permission
+                for permission in required_permissions_for_prompt(task["prompt"])
+                if permission not in user["permissions"]
+            ]
+            if missing_tool_permissions:
+                database.insert_audit_log(
+                    conn,
+                    actor_id=user["id"],
+                    action="run.create",
+                    resource=task_id,
+                    decision="deny",
+                    payload={
+                        "missing_permissions": missing_tool_permissions,
+                        "approval_write_requested": requires_approval_write(task["prompt"]),
+                    },
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"missing_permissions": missing_tool_permissions},
+                )
             conn.execute(
                 """
                 INSERT INTO runs (id, task_id, requested_by, status, created_at)
@@ -117,10 +176,27 @@ def create_app() -> FastAPI:
     def get_run(run_id: str, user: dict = Depends(get_current_user)) -> RunOut:
         with database.connect() as conn:
             database.init_db(conn)
-            row = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+            row = conn.execute(
+                """
+                SELECT runs.*, tasks.created_by
+                FROM runs
+                JOIN tasks ON tasks.id = runs.task_id
+                WHERE runs.id = ?
+                """,
+                (run_id,),
+            ).fetchone()
             if not row:
-                raise HTTPException(status_code=404, detail="运行记录不存在。")
-            # TODO(candidate/P1): 校验所有者或管理员可见性。
+                raise HTTPException(status_code=404, detail="Run not found.")
+            if not _can_view_run(user, row):
+                database.insert_audit_log(
+                    conn,
+                    actor_id=user["id"],
+                    action="run.read",
+                    resource=run_id,
+                    decision="deny",
+                    payload={"reason": "run_not_visible"},
+                )
+                raise HTTPException(status_code=403, detail={"code": "run_not_visible"})
             database.insert_audit_log(
                 conn,
                 actor_id=user["id"],
@@ -128,14 +204,35 @@ def create_app() -> FastAPI:
                 resource=run_id,
                 payload={},
             )
-        return _run_from_row(row)
+        row_data = dict(row)
+        row_data.pop("created_by", None)
+        return _run_from_row(row_data)
 
     @app.get("/api/runs/{run_id}/events")
     def get_run_events(run_id: str, user: dict = Depends(get_current_user)) -> dict[str, Any]:
         with database.connect() as conn:
             database.init_db(conn)
-            # TODO(candidate/P1): 先校验 run 是否存在；不存在应返回 404。
-            # 事件可见性必须与 get_run 一致：仅请求人、任务创建人或管理员可读。
+            run = conn.execute(
+                """
+                SELECT runs.*, tasks.created_by
+                FROM runs
+                JOIN tasks ON tasks.id = runs.task_id
+                WHERE runs.id = ?
+                """,
+                (run_id,),
+            ).fetchone()
+            if not run:
+                raise HTTPException(status_code=404, detail="Run not found.")
+            if not _can_view_run(user, run):
+                database.insert_audit_log(
+                    conn,
+                    actor_id=user["id"],
+                    action="run.events.read",
+                    resource=run_id,
+                    decision="deny",
+                    payload={"reason": "run_not_visible"},
+                )
+                raise HTTPException(status_code=403, detail={"code": "run_not_visible"})
             rows = conn.execute(
                 """
                 SELECT seq, type, tool_name, payload_json, created_at
@@ -159,7 +256,9 @@ def create_app() -> FastAPI:
                     "seq": row["seq"],
                     "type": row["type"],
                     "tool_name": row["tool_name"],
-                    "payload": database.decode_json(row["payload_json"], {}),
+                    "payload": database.sanitize_for_public(
+                        database.decode_json(row["payload_json"], {})
+                    ),
                     "created_at": row["created_at"],
                 }
                 for row in rows
@@ -211,7 +310,9 @@ def create_app() -> FastAPI:
                     "action": row["action"],
                     "resource": row["resource"],
                     "decision": row["decision"],
-                    "payload": database.decode_json(row["payload_json"], {}),
+                    "payload": database.sanitize_for_public(
+                        database.decode_json(row["payload_json"], {})
+                    ),
                     "created_at": row["created_at"],
                 }
                 for row in rows

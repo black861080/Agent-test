@@ -15,6 +15,10 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
         if ":" in line:
             key, value = line.split(":", 1)
             metadata[key.strip()] = value.strip()
+            if key.strip() != "permission" and "permission:" in value:
+                before, permission = value.split("permission:", 1)
+                metadata[key.strip()] = before.strip()
+                metadata["permission"] = permission.strip()
     return metadata, parts[2].strip()
 
 
@@ -55,4 +59,3 @@ def split_document(document: dict[str, str], max_chars: int = 700) -> list[dict[
     if current:
         chunks.append({"id": f"{document['doc_id']}:{index}", "content": current})
     return chunks
-
