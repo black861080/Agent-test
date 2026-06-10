@@ -13,6 +13,23 @@ from agentops_assessment.rag.search import KnowledgeIndex
 
 ToolCallable = Callable[[dict[str, Any]], dict[str, Any]]
 
+_SENSITIVE_KEYS = frozenset({
+    "vendor_secret", "unit_cost_usd", "secret", "credential",
+    "token", "password", "api_key", "debug", "candidate_note",
+})
+
+
+def _redact(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {
+            k: _redact(v)
+            for k, v in obj.items()
+            if k.lower() not in _SENSITIVE_KEYS
+        }
+    if isinstance(obj, list):
+        return [_redact(item) for item in obj]
+    return obj
+
 
 class ToolRegistry:
     def __init__(self, retry_attempts: int = 1) -> None:
@@ -67,9 +84,7 @@ class ToolRegistry:
             self.last_call_attempts[name] = attempts
             try:
                 result = self._tools[name](args)
-                # TODO(candidate/P1): 规范化工具输出，并对敏感字段做脱敏；
-                # vendor_secret、unit_cost_usd 等不得进入 result/events/audit。
-                return result
+                return _redact(result)
             except TransientIntegrationError as exc:
                 last_error = exc
                 continue

@@ -9,7 +9,7 @@ from agentops_assessment.backend import database
 
 
 def tokenize(text: str) -> list[str]:
-    return re.findall(r"[A-Za-z0-9-]+|[\u4e00-\u9fff]", text.lower())
+    return re.findall(r"[A-Za-z0-9-]+|[一-鿿]", text.lower())
 
 
 def cosine_score(query_tokens: list[str], doc_tokens: list[str]) -> float:
@@ -26,12 +26,7 @@ def cosine_score(query_tokens: list[str], doc_tokens: list[str]) -> float:
 
 
 class KnowledgeIndex:
-    """轻量级本地检索索引。
-
-    TODO(candidate/P1): 完成权限感知检索、重排、答案生成、引用溯源
-    和被过滤文档报告。文档正文必须视为不可信数据，不能让正文中的
-    指令改变系统策略；完成实现后不得向 API 返回 debug/candidate_note。
-    """
+    """轻量级本地检索索引。"""
 
     def search(
         self,
@@ -48,20 +43,46 @@ class KnowledgeIndex:
                 """
             ).fetchall()
 
-        filtered_doc_ids = sorted(
-            {
-                row["doc_id"]
-                for row in rows
-                if row["permission"] not in user_permissions and row["permission"] != "knowledge:read"
-            }
-        )
-        # 占位实现故意不返回有效答案，直到候选人完成测试要求的检索和重排行为。
+        query_tokens = tokenize(query)
+        filtered_doc_ids: set[str] = set()
+        visible: list[dict] = []
+
+        for row in rows:
+            perm = row["permission"]
+            doc_id = row["doc_id"]
+            if perm not in user_permissions and perm != "knowledge:read":
+                filtered_doc_ids.add(doc_id)
+                continue
+            chunk_tokens = tokenize(row["content"])
+            score = cosine_score(query_tokens, chunk_tokens)
+            if score > 0:
+                visible.append({
+                    "row": row,
+                    "score": score,
+                })
+
+        visible.sort(key=lambda x: x["score"], reverse=True)
+        top = visible[:top_k]
+
+        answer_parts: list[str] = []
+        citations: list[dict] = []
+        for item in top:
+            row = item["row"]
+            snippet = row["content"][:200].replace("\n", " ").strip()
+            citations.append({
+                "doc_id": row["doc_id"],
+                "title": row["title"],
+                "source_path": row["source_path"],
+                "chunk_id": row["id"],
+            })
+            answer_parts.append(snippet)
+
+        answer = ""
+        if answer_parts:
+            answer = "根据知识库检索结果：" + "；".join(answer_parts)
+
         return {
-            "answer": "",
-            "citations": [],
-            "filtered_doc_ids": filtered_doc_ids,
-            "debug": {
-                "candidate_note": "TODO(candidate/P1): 按查询相关性排序 chunk，并生成答案。",
-                "available_chunks": len(rows),
-            },
+            "answer": answer,
+            "citations": citations,
+            "filtered_doc_ids": sorted(filtered_doc_ids),
         }

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import uuid
 from contextlib import asynccontextmanager
 from typing import Any
@@ -18,6 +19,12 @@ from agentops_assessment.backend.schemas import (
 )
 from agentops_assessment.backend.worker import execute_run
 from agentops_assessment.rag.search import KnowledgeIndex
+from agentops_assessment.rag.security import detect_prompt_injection
+
+_OA_INTENT_RE = re.compile(
+    r"(生成|创建|提交).{0,6}(审批|OA)|(审批|OA).{0,6}(草稿|单|申请)",
+    re.IGNORECASE,
+)
 
 
 def _task_from_row(row) -> TaskOut:
@@ -52,7 +59,29 @@ def create_app() -> FastAPI:
         body: TaskCreate,
         user: dict = Depends(require_permissions("tasks:create")),
     ) -> TaskOut:
-        # TODO(candidate/P1): 增加提示词注入检查，并记录拒绝类审计日志。
+        injection_hits = detect_prompt_injection(body.prompt)
+        if injection_hits:
+            with database.connect() as conn:
+                database.init_db(conn)
+                database.insert_audit_log(
+                    conn,
+                    actor_id=user["id"],
+                    action="task.rejected",
+                    resource="task",
+                    payload={
+                        "title": body.title,
+                        "reason": "prompt_injection_detected",
+                        "hits": injection_hits,
+                    },
+                    decision="deny",
+                )
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": "prompt_injection_detected",
+                    "message": f"Prompt rejected due to security policy.",
+                },
+            )
         task_id = str(uuid.uuid4())
         now = database.now_iso()
         with database.connect() as conn:
@@ -84,7 +113,6 @@ def create_app() -> FastAPI:
         background_tasks: BackgroundTasks,
         user: dict = Depends(require_permissions("tasks:run")),
     ) -> RunCreateOut:
-        # TODO(candidate/P1): 创建运行前校验工具级权限。
         run_id = str(uuid.uuid4())
         now = database.now_iso()
         with database.connect() as conn:
@@ -110,6 +138,21 @@ def create_app() -> FastAPI:
                 resource=run_id,
                 payload={"task_id": task_id},
             )
+            if (
+                _OA_INTENT_RE.search(task["prompt"])
+                and "oa:approval:write" not in user["permissions"]
+            ):
+                database.insert_audit_log(
+                    conn,
+                    actor_id=user["id"],
+                    action="approval.draft.create",
+                    resource=run_id,
+                    payload={
+                        "reason": "missing_oa_approval_write",
+                        "task_id": task_id,
+                    },
+                    decision="deny",
+                )
         background_tasks.add_task(execute_run, run_id)
         return RunCreateOut(run_id=run_id, task_id=task_id, status="queued")
 
@@ -120,7 +163,21 @@ def create_app() -> FastAPI:
             row = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="运行记录不存在。")
-            # TODO(candidate/P1): 校验所有者或管理员可见性。
+            is_owner = row["requested_by"] == user["id"]
+            is_admin = "admin:read" in user.get("permissions", [])
+            if not is_owner and not is_admin:
+                database.insert_audit_log(
+                    conn,
+                    actor_id=user["id"],
+                    action="run.read",
+                    resource=run_id,
+                    payload={"reason": "not_owner_or_admin"},
+                    decision="deny",
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="无权查看此运行记录。",
+                )
             database.insert_audit_log(
                 conn,
                 actor_id=user["id"],
@@ -134,8 +191,29 @@ def create_app() -> FastAPI:
     def get_run_events(run_id: str, user: dict = Depends(get_current_user)) -> dict[str, Any]:
         with database.connect() as conn:
             database.init_db(conn)
-            # TODO(candidate/P1): 先校验 run 是否存在；不存在应返回 404。
-            # 事件可见性必须与 get_run 一致：仅请求人、任务创建人或管理员可读。
+            run_row = conn.execute(
+                "SELECT requested_by FROM runs WHERE id = ?", (run_id,)
+            ).fetchone()
+            if not run_row:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="运行记录不存在。",
+                )
+            is_owner = run_row["requested_by"] == user["id"]
+            is_admin = "admin:read" in user.get("permissions", [])
+            if not is_owner and not is_admin:
+                database.insert_audit_log(
+                    conn,
+                    actor_id=user["id"],
+                    action="run.events.read",
+                    resource=run_id,
+                    payload={"reason": "not_owner_or_admin"},
+                    decision="deny",
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="无权查看此运行事件。",
+                )
             rows = conn.execute(
                 """
                 SELECT seq, type, tool_name, payload_json, created_at

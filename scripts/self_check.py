@@ -17,7 +17,11 @@ def main() -> int:
 
     print("运行公开自检测试...")
     proc = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", *PUBLIC_TESTS],
+        [
+            sys.executable, "-m", "pytest", "-q",
+            "--import-mode=importlib",
+            *PUBLIC_TESTS,
+        ],
         cwd=ROOT,
         text=True,
         check=False,
